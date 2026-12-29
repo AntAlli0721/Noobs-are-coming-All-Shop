@@ -8,8 +8,19 @@
  */
 
 const AS_MOD_ID = "noobs-allshop"
-const AS_VERSION = "1.1.0"
+const AS_VERSION = "1.2.0"
 const AS_LOG = "[NoobsAllShop]"
+const AS_HIDE_UNAVAILABLE_KEY = "noobs-allshop.hideUnavailable"
+// Zero-price unlimited items only exist in the cheat shop. The quantity still
+// has to be a finite number so "Max" and the total price stay well-defined.
+const AS_MAX_ZERO_PRICE_QTY = 9999
+// Bulk unlimited purchases are applied in chunks so a large soul balance cannot
+// freeze the renderer while thousands of units are being added.
+const AS_BULK_THRESHOLD = 20
+const AS_BULK_START_CHUNK = 500
+const AS_BULK_MIN_CHUNK = 100
+const AS_BULK_MAX_CHUNK = 20000
+const AS_BULK_FRAME_BUDGET_MS = 8
 
 let R = null // game runtime
 let U = null // global Utils helper from the game
@@ -19,6 +30,9 @@ let styleEl = null
 let bootErrorShown = false
 let menuBackPatched = false
 let escapeGuardInstalled = false
+let saveQueueInstalled = false
+let currentRunSaveQueue = Promise.resolve()
+let hideUnavailablePreference = null
 const states = new Map()
 
 const STRINGS = {
@@ -36,6 +50,13 @@ const STRINGS = {
 		cheaterActive: "作弊者生效",
 		cheaterActivated: "作弊者已生效：限定道具持有上限翻倍",
 		cheaterNote: "作弊者生效：持有上限 {owned}/{cap}",
+		unlimited: "不限量",
+		unlimitedNote: "已拥有 {owned} · 无持有上限，可任意购买",
+		hideUnavailable: "隐藏不可购买",
+		hideUnavailableTitle: "隐藏当前无法购买的商品（已售罄、未解锁、受限、武器槽已满或灵魂不足）",
+		bulkPurchasing: "正在购买… {done}/{total}",
+		bulkBlocked: "正在处理购买，请稍候…",
+		emptyUnavailable: "当前没有可购买的商品",
 		emptyStat: "没有影响“{stat}”的商品",
 		closeShop: "关闭全商品",
 		closeShopTitle: "关闭全商品商店，回到原版商店界面",
@@ -88,6 +109,13 @@ const STRINGS = {
 		cheaterActive: "Cheater active",
 		cheaterActivated: "Cheater active: limited item hold caps are doubled",
 		cheaterNote: "Cheater active: hold limit {owned}/{cap}",
+		unlimited: "Unlimited",
+		unlimitedNote: "Owned {owned} · no hold limit, buy as many as you like",
+		hideUnavailable: "Hide unavailable",
+		hideUnavailableTitle: "Hide products you cannot currently buy (sold out, locked, restricted, no weapon slots, or not enough souls)",
+		bulkPurchasing: "Purchasing… {done}/{total}",
+		bulkBlocked: "A purchase is already in progress",
+		emptyUnavailable: "No products are available to buy right now",
 		emptyStat: "No products affect {stat}",
 		closeShop: "Vanilla Shop",
 		closeShopTitle: "Close All Shop and return to the original shop screen",
@@ -187,6 +215,25 @@ function sleep(ms) {
 
 function hasClass(el, name) {
 	return !!el && el.classList && el.classList.contains(name)
+}
+
+function getHideUnavailablePreference() {
+	if (hideUnavailablePreference !== null) return hideUnavailablePreference
+	try {
+		hideUnavailablePreference = window.localStorage.getItem(AS_HIDE_UNAVAILABLE_KEY) === "1"
+	} catch (_) {
+		hideUnavailablePreference = false
+	}
+	return hideUnavailablePreference
+}
+
+function setHideUnavailablePreference(value) {
+	hideUnavailablePreference = !!value
+	try {
+		window.localStorage.setItem(AS_HIDE_UNAVAILABLE_KEY, hideUnavailablePreference ? "1" : "0")
+	} catch (_) {
+		// A blocked storage backend must not stop the toggle from working.
+	}
 }
 
 function installStyles() {
@@ -392,6 +439,24 @@ function installEscapeGuard() {
 	escapeGuardInstalled = true
 }
 
+function installSaveQueue() {
+	const save = R?.save
+	if (saveQueueInstalled || !save || typeof save.CurrentRun_Save !== "function") return
+	const original = save.CurrentRun_Save
+	// The native inventory refresh and the purchase itself both request a run
+	// save. They write the same .tmp file, so overlapping writes can leave
+	// trailing bytes in current_run.json. Serialize every run save through one
+	// promise chain; the newest queued snapshot is written last.
+	save.CurrentRun_Save = function (data) {
+		const queued = currentRunSaveQueue.then(() => original.call(save, data))
+		currentRunSaveQueue = queued.catch((error) => {
+			warn("Could not save current run", error)
+		})
+		return currentRunSaveQueue
+	}
+	saveQueueInstalled = true
+}
+
 // ---------------------------------------------------------------------------
 // Catalogue model
 // ---------------------------------------------------------------------------
@@ -520,6 +585,15 @@ function itemInventoryCount(player, item) {
 	return matching.reduce((sum, entry) => sum + Number(entry.quantity ?? 0), 0)
 }
 
+// Regular items without a finite hold limit. Weapons, upgradable entries,
+// uniques and limited items keep their own native restrictions. Rock's giant
+// Limit value (999999999) is the game's way of saying "unlimited" as well.
+function hasNoHoldLimit(variant) {
+	if (!variant || variant.itemType !== "Item" || variant.upgradable) return false
+	const rawLimit = Number(variant.limitCount ?? Infinity)
+	return !Number.isFinite(rawLimit) || rawLimit >= 100000
+}
+
 function evaluateVariant(state, variant) {
 	const player = state.player
 	const result = {
@@ -529,6 +603,7 @@ function evaluateVariant(state, variant) {
 		owned: 0,
 		limit: 0,
 		limitBoosted: false,
+		unlimited: false,
 		upgrade: false,
 		unlockWave: unlockWaveFor(variant),
 	}
@@ -609,13 +684,17 @@ function evaluateVariant(state, variant) {
 		return result
 	}
 
-	// Mirrors the native "10 (+1 per 10 waves after 20)" infinite-item cap.
-	// The giant finite limit used by Rock is also handled through this practical
-	// per-shop cap so "Max" can never try to add a billion objects at once.
-	const extra = Math.max(0, Math.floor((waveCount() - 20) / 10))
-	const isPracticalInfinite = !Number.isFinite(rawLimit) || rawLimit >= 100000
-	let cap = isPracticalInfinite ? 10 + extra : rawLimit
-	if (!isPracticalInfinite && hasCheatUnique(player)) {
+	// Non-limited items are truly unlimited in All Shop: only the soul balance
+	// and the game's own inventory rules constrain how many can be bought.
+	if (hasNoHoldLimit(variant)) {
+		result.unlimited = true
+		result.limit = Infinity
+		result.stock = Infinity
+		return result
+	}
+
+	let cap = rawLimit
+	if (hasCheatUnique(player)) {
 		// With Cheat_Unique the native shop can roll an exhausted unique/limited
 		// item again while its owned count is below twice its limit. A catalogue
 		// always shows everything, so expose that as a doubled hold limit.
@@ -631,9 +710,21 @@ function evaluateVariant(state, variant) {
 function getMaxBuyable(state, variant) {
 	const ev = evaluateVariant(state, variant)
 	if (ev.stock <= 0) return 0
-	if (ev.price <= 0) return ev.stock
+	if (ev.price <= 0) {
+		if (Number.isFinite(ev.stock)) return ev.stock
+		return AS_MAX_ZERO_PRICE_QTY
+	}
 	const affordable = Math.floor(Math.max(0, currentCoins(state.player)) / ev.price)
+	if (!Number.isFinite(affordable)) return AS_MAX_ZERO_PRICE_QTY
+	if (ev.unlimited) return Math.max(0, affordable)
 	return Math.max(0, Math.min(ev.stock, affordable))
+}
+
+function groupIsUnavailable(state, group) {
+	for (const variant of group.variants) {
+		if (getMaxBuyable(state, variant) > 0) return false
+	}
+	return true
 }
 
 function defaultVariant(state, group) {
@@ -646,14 +737,22 @@ function defaultVariant(state, group) {
 }
 
 function selectedVariant(state, group) {
+	let chosen = null
 	const evo = state.selection.get(group.key)
 	if (evo !== undefined) {
-		const hit = group.variants.find((v) => v.evolution === evo)
-		if (hit) return hit
+		chosen = group.variants.find((v) => v.evolution === evo) || null
 	}
-	const v = defaultVariant(state, group)
-	state.selection.set(group.key, v.evolution)
-	return v
+	if (!chosen) {
+		chosen = defaultVariant(state, group)
+		state.selection.set(group.key, chosen.evolution)
+	}
+	// With the unavailable filter on, show a quality that can actually be bought
+	// when the remembered one is sold out, unaffordable or otherwise blocked.
+	if (state.hideUnavailable && getMaxBuyable(state, chosen) <= 0) {
+		const alternative = group.variants.find((variant) => getMaxBuyable(state, variant) > 0)
+		if (alternative) return alternative
+	}
+	return chosen
 }
 
 function filteredGroups(state) {
@@ -666,6 +765,7 @@ function filteredGroups(state) {
 		if (state.tab === "item" && group.itemType !== "Item") return false
 		if (state.statFilter && !group.affectedStats?.has(state.statFilter)) return false
 		if (q && !group.searchText.includes(q)) return false
+		if (state.hideUnavailable && groupIsUnavailable(state, group)) return false
 		return true
 	})
 }
@@ -758,6 +858,11 @@ function updateToolbar(state) {
 		ready.textContent = R.singlePlayer ? t("ready") : isReady ? t("cancelReady") : t("readyTeam")
 		ready.classList.toggle("is-ready", isReady)
 	}
+	const hideToggle = el.querySelector(".as-hide-unavailable")
+	if (hideToggle) {
+		hideToggle.classList.toggle("is-active", !!state.hideUnavailable)
+		hideToggle.setAttribute("aria-pressed", state.hideUnavailable ? "true" : "false")
+	}
 }
 
 function showToast(state, message, isError = false) {
@@ -791,7 +896,7 @@ function renderGrid(state, options = {}) {
 		const soldOut = ev.stock <= 0
 		const itemTypeLabel = group.itemType === "Weapon" ? t("weapon") : t("item")
 		const sub = `${itemTypeLabel} · ${qualityName(variant)}`
-		let stockLabel = t("remaining", { n: ev.stock })
+		let stockLabel = ev.unlimited ? t("unlimited") : t("remaining", { n: ev.stock })
 		if (soldOut) stockLabel = ev.reason === "noSlots" ? t("noSlots") : ev.reason === "ownedHigher" ? t("ownedHigher") : t("soldOut")
 		else if (ev.reason === "restricted") stockLabel = t("buyBlocked")
 
@@ -814,7 +919,11 @@ function renderGrid(state, options = {}) {
 		`)
 	}
 
-	const emptyText = state.statFilter ? t("emptyStat", { stat: statDisplayName(state.statFilter) }) : t("empty")
+	const emptyText = state.statFilter
+		? t("emptyStat", { stat: statDisplayName(state.statFilter) })
+		: state.hideUnavailable && !state.query.trim()
+			? t("emptyUnavailable")
+			: t("empty")
 	grid.innerHTML = html.length ? html.join("") : `<div class="as-empty">${escapeHtml(emptyText)}</div>`
 
 	for (const card of grid.querySelectorAll(".as-card")) {
@@ -859,7 +968,8 @@ function qualityChipsHtml(state, group, selected) {
 			}
 			const ev = evaluateVariant(state, variant)
 			const selectedClass = variant.evolution === selected.evolution ? " is-selected" : ""
-			const title = ev.stock > 0 ? `${formatNumber(ev.price)} · ${t("remaining", { n: ev.stock })}` : t("soldOut")
+			const stockText = ev.unlimited ? t("unlimited") : t("remaining", { n: ev.stock })
+			const title = ev.stock > 0 ? `${formatNumber(ev.price)} · ${stockText}` : t("soldOut")
 			const stockMark = ev.stock > 0 ? "" : `<small>0</small>`
 			return `<button type="button" class="as-chip as-quality-chip${selectedClass}" style="--chip-tier:${escapeHtml(color)}" data-evo="${variant.evolution}" title="${escapeHtml(title)}"><span class="as-chip-dot"></span>${escapeHtml(qualityName(variant))}${stockMark}</button>`
 		})
@@ -879,6 +989,7 @@ function noteFor(state, group, variant, ev) {
 		return { text: t("weaponSlots", { used: inv.items.length, total: inv.slotCount, stock: ev.stock }), warning: ev.stock <= 0 }
 	}
 	if (variant.upgradable && ev.upgrade) return { text: t("upgradeReplace"), warning: false }
+	if (ev.unlimited) return { text: t("unlimitedNote", { owned: formatNumber(ev.owned) }), warning: false }
 	if (ev.limitBoosted) return { text: t("cheaterNote", { owned: ev.owned, cap: ev.limit }), warning: ev.stock <= 0 }
 	if (Number.isFinite(Number(variant.limitCount)) && Number(variant.limitCount) < 100000) {
 		return { text: t("ownedLimit", { owned: ev.owned, limit: ev.limit }), warning: ev.stock <= 0 }
@@ -906,6 +1017,8 @@ function renderDetailControls(state, focusRoleName) {
 	let buyLabel = t("buy")
 	if (ev.stock <= 0) buyLabel = ev.reason === "noSlots" ? t("noSlots") : ev.reason === "ownedHigher" ? t("ownedHigher") : ev.reason === "restricted" ? t("buyBlocked") : t("soldOut")
 	else if (maxQty <= 0) buyLabel = t("noFunds")
+	else if (state.purchasing) buyLabel = t("bulkBlocked")
+	const stockText = ev.unlimited ? t("unlimited") : t("remaining", { n: ev.stock })
 
 	m.buyHost.innerHTML = `
 		<div class="as-detail-heading" style="--tier:${escapeHtml(color)}">
@@ -918,10 +1031,10 @@ function renderDetailControls(state, focusRoleName) {
 		</div>
 		<div class="as-note${note.warning ? " is-warning" : ""}">${escapeHtml(note.text)}</div>
 		<div class="as-qty-block">
-			<div class="as-section-label"><span>${escapeHtml(t("quantity"))}</span><span>${escapeHtml(t("remaining", { n: ev.stock }))}</span></div>
+			<div class="as-section-label"><span>${escapeHtml(t("quantity"))}</span><span>${escapeHtml(stockText)}</span></div>
 			<div class="as-qty-row">
 				<button type="button" class="as-qty-btn" data-role="qtyMinus" aria-label="Decrease">−</button>
-				<div class="as-qty-value">${qty}</div>
+				<div class="as-qty-value">${escapeHtml(formatNumber(qty))}</div>
 				<button type="button" class="as-qty-btn" data-role="qtyPlus" aria-label="Increase">+</button>
 				<button type="button" class="as-qty-btn is-max" data-role="qtyMax">${escapeHtml(t("max"))}</button>
 			</div>
@@ -931,7 +1044,7 @@ function renderDetailControls(state, focusRoleName) {
 				<span class="as-total-label">${poor ? escapeHtml(t("coinsShort", { n: formatNumber(Math.max(0, total - currentCoins(player))) })) : escapeHtml(t("total"))}</span>
 				<span class="as-total-value${poor ? " is-poor" : ""}"><img src="coin_icon_gray.png" alt="">${formatNumber(total)}</span>
 			</div>
-			<button type="button" class="as-buy${ev.stock <= 0 || maxQty <= 0 ? " is-disabled" : ""}" data-role="buy">${escapeHtml(buyLabel)}</button>
+			<button type="button" class="as-buy${ev.stock <= 0 || maxQty <= 0 || state.purchasing ? " is-disabled" : ""}" data-role="buy">${escapeHtml(buyLabel)}</button>
 			<button type="button" class="as-back" data-role="back">${escapeHtml(t("back"))}</button>
 		</div>
 	`
@@ -941,6 +1054,7 @@ function renderDetailControls(state, focusRoleName) {
 		const next = group.variants.find((candidate) => candidate.evolution === evo)
 		if (!next) continue
 		makeFocusable(state, chip, () => {
+			if (state.purchasing) return
 			state.selection.set(group.key, next.evolution)
 			m.variant = next
 			m.qty = 1
@@ -951,6 +1065,7 @@ function renderDetailControls(state, focusRoleName) {
 	const minus = m.buyHost.querySelector('[data-role="qtyMinus"]')
 	if (minus && qty > 1) {
 		makeFocusable(state, minus, () => {
+			if (state.purchasing) return
 			m.qty = Math.max(1, m.qty - 1)
 			updateModal(state, "qtyMinus")
 		})
@@ -959,6 +1074,7 @@ function renderDetailControls(state, focusRoleName) {
 	const plus = m.buyHost.querySelector('[data-role="qtyPlus"]')
 	if (plus && qty < maxQty) {
 		makeFocusable(state, plus, () => {
+			if (state.purchasing) return
 			m.qty = Math.min(maxQty, m.qty + 1)
 			updateModal(state, "qtyPlus")
 		})
@@ -967,13 +1083,14 @@ function renderDetailControls(state, focusRoleName) {
 	const maxBtn = m.buyHost.querySelector('[data-role="qtyMax"]')
 	if (maxBtn && maxQty > 1 && qty < maxQty) {
 		makeFocusable(state, maxBtn, () => {
+			if (state.purchasing) return
 			m.qty = maxQty
 			updateModal(state, "qtyMax")
 		})
 	} else if (maxBtn) maxBtn.classList.add("is-disabled")
 
 	const buy = m.buyHost.querySelector('[data-role="buy"]')
-	if (buy && ev.stock > 0 && maxQty > 0) {
+	if (buy && ev.stock > 0 && maxQty > 0 && !state.purchasing) {
 		makeFocusable(state, buy, () => attemptPurchase(state, qty))
 	}
 
@@ -1082,6 +1199,10 @@ function openModal(state, group, variant) {
 
 function closeModal(state, options = {}) {
 	if (!state.active || !state.modal) return
+	if (state.purchasing) {
+		showToast(state, t("bulkBlocked"), true)
+		return
+	}
 	const tip = state.modal.tip
 	if (tip?.element) tip.element.remove()
 	state.modal = null
@@ -1185,6 +1306,10 @@ function focusFirstNativeOffer(state) {
 
 function collapseToNativeShop(state) {
 	if (!state.active || state.collapsed) return
+	if (state.purchasing) {
+		showToast(state, t("bulkBlocked"), true)
+		return
+	}
 	if (state.modal) closeModal(state, { keepGridFocus: true })
 	state.statFilter = null
 	updateStatFilterVisuals(state)
@@ -1253,10 +1378,14 @@ function playFail(state) {
 	}
 }
 
-function recordPurchase(player, boughtCount, totalPrice) {
+function applyPurchaseCharge(player, boughtCount, totalPrice) {
 	player.AddCoins(-totalPrice)
 	player.stats.Stat_Add("BoughtItems", boughtCount)
 	player.stats.Stat_Add("BoughtItems_LastShop", boughtCount)
+}
+
+function recordPurchase(player, boughtCount, totalPrice) {
+	applyPurchaseCharge(player, boughtCount, totalPrice)
 	try {
 		R.audio.PlaySound("UI_Buy")
 	} catch (_) {
@@ -1278,6 +1407,253 @@ function recordPurchase(player, boughtCount, totalPrice) {
 		R.progress.CurrentRun_Save("Shop_Buy")
 	} catch (error) {
 		warn("Could not save purchase", error)
+	}
+}
+
+function finalizeBulkPurchase(player, boughtCount) {
+	try {
+		R.audio.PlaySound("UI_Buy")
+	} catch (_) {
+		// ignore
+	}
+	// One transaction, one purchase event. Triggering it once per unit would
+	// make multi-million purchases needlessly expensive (and would reroll the
+	// native shop millions of times for Highroller).
+	try {
+		player.TriggerPlayerEvent("On_Shop_Buy")
+	} catch (error) {
+		warn("On_Shop_Buy handler failed", error)
+	}
+	try {
+		player.UpdateCoins()
+	} catch (_) {
+		// ignore
+	}
+	try {
+		R.progress.CurrentRun_Save("Shop_Buy")
+	} catch (error) {
+		warn("Could not save purchase", error)
+	}
+}
+
+// Item.Apply() creates a "StatGained" point burst and sound for every unit.
+// That is fine for a single purchase, but buying thousands at once would flood
+// the renderer with effects. Suppress only the per-unit feedback while the
+// native inventory still applies every unit's stats.
+function withSuppressedStatFeedback(work) {
+	const pointburst = R?.pointburst
+	const audio = R?.audio
+	const originalBurst = pointburst?.CreatePointBurst_Icon
+	const originalSound = audio?.PlaySound
+	let burstPatched = false
+	let soundPatched = false
+	try {
+		if (pointburst && typeof originalBurst === "function") {
+			pointburst.CreatePointBurst_Icon = () => {}
+			burstPatched = true
+		}
+		if (audio && typeof originalSound === "function") {
+			audio.PlaySound = function (name, ...args) {
+				if (String(name).includes("StatGained")) return
+				return originalSound.call(this, name, ...args)
+			}
+			soundPatched = true
+		}
+	} catch (error) {
+		warn("Could not suppress bulk purchase feedback", error)
+	}
+	try {
+		return work()
+	} finally {
+		if (burstPatched) {
+			try {
+				pointburst.CreatePointBurst_Icon = originalBurst
+			} catch (_) {
+				// ignore
+			}
+		}
+		if (soundPatched) {
+			try {
+				audio.PlaySound = originalSound
+			} catch (_) {
+				// ignore
+			}
+		}
+	}
+}
+
+function mountPurchaseShield() {
+	const shield = document.createElement("div")
+	shield.className = "as-purchase-shield"
+	shield.setAttribute("aria-hidden", "true")
+	document.body.appendChild(shield)
+	return shield
+}
+
+// Almost every unlimited item consists only of unconditional additive stat
+// effects. Those can be applied once with a multiplied value instead of calling
+// Item.Apply() once per unit, which keeps huge purchases instant. Items with
+// any other or capped effect fall back to the native per-unit path.
+function canAggregateUnlimitedStatItem(variant) {
+	const effects = variant?.effects
+	if (variant?.noStack) return false
+	if (!Array.isArray(effects) || effects.length === 0) return false
+	return effects.every((effect) => {
+		if (!effect || effect.constructor?.name !== "Effect_Stat") return false
+		if (typeof effect.Stat !== "string" || typeof effect.PermaType !== "function") return false
+		if (typeof effect.IsPermanentButGained !== "function") return false
+		if (effect.GainMax) return false
+		try {
+			if (typeof effect.HasMaxGain === "function" && effect.HasMaxGain()) return false
+		} catch (_) {
+			return false
+		}
+		return Number.isFinite(Number(effect.Value))
+	})
+}
+
+function applyAggregatedStatItem(player, stack, quantity) {
+	for (const effect of stack.effects || []) {
+		if (!effect || effect.constructor?.name !== "Effect_Stat" || effect.GainMax) {
+			throw new Error("Unexpected effect in an aggregated purchase")
+		}
+		const value = Number(effect.Value)
+		player.stats.Stat_Add(effect.Stat, value * quantity, effect.PermaType())
+		if (value !== 0 && effect.IsPermanentButGained()) {
+			effect.gained += value * quantity
+			if (effect.effectSaveData) effect.effectSaveData.gained = effect.gained
+		}
+	}
+}
+
+// Unlimited items can be bought in very large quantities. Add them through the
+// native inventory in adaptive chunks, yielding between chunks, so the shop
+// stays responsive and the coins are charged for exactly what was added.
+async function bulkPurchase(state, modal, variant, qty, unitPrice) {
+	if (state.purchasing) return
+	const player = state.player
+	const inventory = player.inventory
+	state.purchasing = true
+	const shield = mountPurchaseShield()
+	let bought = 0
+	let chunkSize = AS_BULK_START_CHUNK
+	let lastYieldAt = performance.now()
+	const aggregate = canAggregateUnlimitedStatItem(variant)
+
+	try {
+		if (aggregate) {
+			let stack = inventory.items.find((entry) => entry.nameEvo === variant.nameEvo && !entry.noStack)
+			if (!stack) {
+				const beforeCreate = itemInventoryCount(player, variant)
+				inventory.AddItem(variant, 1, null, false)
+				stack = inventory.items.find((entry) => entry.nameEvo === variant.nameEvo && !entry.noStack)
+				const created = Math.max(0, itemInventoryCount(player, variant) - beforeCreate)
+				if (stack) {
+					bought = created
+				} else if (created > 0) {
+					bought = created
+					applyPurchaseCharge(player, bought, unitPrice * bought)
+				}
+			}
+			if (stack) {
+				const remaining = qty - bought
+				if (remaining > 0) {
+					const index = inventory.items.indexOf(stack)
+					if (index > -1) {
+						inventory.items.splice(index, 1)
+						inventory.items.splice(inventory.addItemOffset, 0, stack)
+					}
+					stack.quantity += remaining
+					bought += remaining
+					applyPurchaseCharge(player, bought, unitPrice * bought)
+					applyAggregatedStatItem(player, stack, remaining)
+				}
+				if (bought > 0) {
+					try {
+						player.UpdateCoins()
+					} catch (_) {
+						// ignore
+					}
+					try {
+						inventory.Refresh()
+					} catch (error) {
+						warn("Could not refresh inventory after bulk purchase", error)
+					}
+				}
+			}
+		}
+		if (!aggregate || bought < qty) {
+			if (state.active && state.modal === modal) {
+				showToast(state, t("bulkPurchasing", { done: formatNumber(bought), total: formatNumber(qty) }))
+			}
+			while (bought < qty) {
+				if (layoutName() !== "GAME") break
+				const want = Math.min(chunkSize, qty - bought)
+				const before = itemInventoryCount(player, variant)
+				const startedAt = performance.now()
+				let added = 0
+				try {
+					added = withSuppressedStatFeedback(() => {
+						inventory.AddItem(variant, want, null, false)
+						return Math.max(0, itemInventoryCount(player, variant) - before)
+					})
+				} catch (error) {
+					warn("Bulk purchase chunk failed", error)
+					break
+				}
+				if (added <= 0) break
+				bought += added
+				applyPurchaseCharge(player, added, unitPrice * added)
+				try {
+					player.UpdateCoins()
+				} catch (_) {
+					// ignore
+				}
+
+				// Grow the chunk while a single native AddItem call is cheap, and
+				// shrink it when the game needs longer to apply the effects.
+				const elapsed = performance.now() - startedAt
+				if (elapsed < 4) chunkSize = Math.min(AS_BULK_MAX_CHUNK, chunkSize * 2)
+				else if (elapsed > 14) chunkSize = Math.max(AS_BULK_MIN_CHUNK, Math.floor(chunkSize / 2))
+
+				if (bought < qty) {
+					if (state.active && state.modal === modal) {
+						showToast(state, t("bulkPurchasing", { done: formatNumber(bought), total: formatNumber(qty) }))
+					}
+					if (performance.now() - lastYieldAt >= AS_BULK_FRAME_BUDGET_MS) {
+						await sleep(0)
+						lastYieldAt = performance.now()
+					}
+				}
+			}
+		}
+	} catch (error) {
+		warn("Bulk purchase stopped unexpectedly", error)
+	} finally {
+		state.purchasing = false
+		try {
+			shield.remove()
+		} catch (_) {
+			// ignore
+		}
+	}
+
+	if (bought > 0) finalizeBulkPurchase(player, bought)
+	if (!state.active) return
+	if (bought <= 0) {
+		playFail(state)
+		showToast(state, t("failed"), true)
+		if (state.modal === modal) updateModal(state, "buy")
+		return
+	}
+
+	const displayName = variant.GetItemDisplayName()
+	showToast(state, t("success", { name: displayName, qty: formatNumber(bought) }))
+	if (state.modal === modal) {
+		modal.qty = 1
+		updateModal(state, "buy")
+	} else {
+		renderGrid(state, { focusAfter: false })
 	}
 }
 
@@ -1311,6 +1687,10 @@ function atomicallyBuy(player, variant, qty, price) {
 function attemptPurchase(state, requestedQty) {
 	const m = state.modal
 	if (!m) return
+	if (state.purchasing) {
+		showToast(state, t("bulkBlocked"), true)
+		return
+	}
 	const player = state.player
 	const variant = m.variant
 	const ev = evaluateVariant(state, variant)
@@ -1328,6 +1708,14 @@ function attemptPurchase(state, requestedQty) {
 		playFail(state)
 		showToast(state, t("noFunds"), true)
 		updateModal(state, "buy")
+		return
+	}
+
+	if (ev.unlimited && qty >= AS_BULK_THRESHOLD) {
+		bulkPurchase(state, m, variant, qty, ev.price).catch((error) => {
+			warn("Bulk purchase threw", error)
+			showFatal("Purchase failed: " + error.message)
+		})
 		return
 	}
 
@@ -1353,7 +1741,7 @@ function attemptPurchase(state, requestedQty) {
 		showToast(state, t("cheaterActivated"))
 		return
 	}
-	showToast(state, bought === 1 && ev.upgrade ? t("successUpgrade", { name: displayName }) : t("success", { name: displayName, qty: bought }))
+	showToast(state, bought === 1 && ev.upgrade ? t("successUpgrade", { name: displayName }) : t("success", { name: displayName, qty: formatNumber(bought) }))
 	m.qty = 1
 	updateModal(state, "buy")
 }
@@ -1376,6 +1764,7 @@ function buildToolbar(state) {
 				<input class="as-search" type="text" spellcheck="false" autocomplete="off" aria-label="${escapeHtml(t("search"))}" placeholder="${escapeHtml(t("search"))}">
 			</label>
 			<span class="as-count"></span>
+			<button type="button" class="as-hide-unavailable" data-role="hideUnavailable" aria-pressed="false" title="${escapeHtml(t("hideUnavailableTitle"))}">${escapeHtml(t("hideUnavailable"))}</button>
 			<button type="button" class="as-close-shop" data-role="closeShop" title="${escapeHtml(t("closeShopTitle"))}">${escapeHtml(t("closeShop"))}</button>
 			<button type="button" class="as-ready" data-role="ready">${escapeHtml(R.singlePlayer ? t("ready") : R.player.shop.validate ? t("cancelReady") : t("readyTeam"))}</button>
 		</div>
@@ -1426,6 +1815,7 @@ function buildToolbar(state) {
 
 	const ready = el.querySelector(".as-ready")
 	makeFocusable(state, ready, () => {
+		if (state.purchasing) return
 		const player = state.player
 		const shop = state.shop
 		if (R.singlePlayer) {
@@ -1434,6 +1824,30 @@ function buildToolbar(state) {
 			shop.ValidateOverlay(!shop.validate)
 			updateToolbar(state)
 		}
+	})
+
+	const hideButton = el.querySelector(".as-hide-unavailable")
+	const toggleHideUnavailable = () => {
+		if (!state.active || state.collapsed || state.purchasing) return
+		const now = performance.now()
+		// Collapse the native sn:pressed event and the DOM click of one mouse
+		// press into a single toggle so the switch cannot flip twice.
+		if (now - (state.hidePressAt || 0) < 180) return
+		state.hidePressAt = now
+		setHideUnavailablePreference(!state.hideUnavailable)
+		for (const candidate of states.values()) {
+			if (!candidate.active) continue
+			candidate.hideUnavailable = getHideUnavailablePreference()
+			updateToolbar(candidate)
+			renderGrid(candidate, { focusAfter: false })
+		}
+		focusElement(state, hideButton)
+	}
+	makeFocusable(state, hideButton, toggleHideUnavailable)
+	hideButton.addEventListener("click", (event) => {
+		event.preventDefault()
+		event.stopPropagation()
+		toggleHideUnavailable()
 	})
 
 	const closeShop = el.querySelector(".as-close-shop")
@@ -1486,6 +1900,9 @@ function createState(player) {
 		statPressAt: 0,
 		statHandlers: new Map(),
 		statRowByKey: new Map(),
+		hideUnavailable: getHideUnavailablePreference(),
+		hidePressAt: 0,
+		purchasing: false,
 		collapsed: false,
 		reopenBtn: null,
 		contextHandler: null,
@@ -1563,6 +1980,7 @@ function shopMenuIsOpen() {
 function scan() {
 	try {
 		if (!R?.players || !R?.menu) return
+		if (!saveQueueInstalled) installSaveQueue()
 		const open = shopMenuIsOpen()
 		for (const player of R.players) {
 			const existing = states.get(player)
@@ -1633,6 +2051,7 @@ async function start() {
 	} catch (_) {
 		// ignore
 	}
+	installSaveQueue()
 	log("loaded", AS_VERSION, "game", R.root?.version || "unknown", "lang", R.settings?.Language || R.translation?.currentLang || "?")
 	clearInterval(scanTimer)
 	scanTimer = setInterval(scan, 160)

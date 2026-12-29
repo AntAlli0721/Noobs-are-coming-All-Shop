@@ -25,7 +25,7 @@ try {
 	$backupPath = Join-Path $installDir "index.js.original"
 	$metaPath = Join-Path $installDir "install.json"
 	$targetRelativePath = "src/index.js"
-	$modVersion = "1.1.0"
+	$modVersion = "1.2.0"
 
 	Assert-NoobsNotRunning
 	if (-not (Test-Path -LiteralPath $loaderTemplate)) { throw "The installer is incomplete: main.inject.js is missing." }

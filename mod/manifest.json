@@ -2,11 +2,11 @@
   "id": "noobs-allshop",
   "name": "Noobs Are Coming - All Shop",
   "displayName": "全商品商店 All Shop",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "game": "Noobs Are Coming",
   "testedGameVersion": "1.3.2",
   "author": "DeepSeek (AI programming assistant, DeepSeek Harness)",
   "entry": "main.js",
   "style": "style.css",
-  "description": "Browse, search, filter and bulk-buy from the full currently available shop catalogue, with per-quality selection and local co-op support."
+  "description": "Browse, search, filter and bulk-buy from the full currently available shop catalogue, with unlimited purchases for non-limited items, a hide-unavailable toggle, per-quality selection and local co-op support."
 }

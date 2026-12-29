@@ -194,6 +194,50 @@
 	border-color: #d4b8ec;
 }
 
+.as-hide-unavailable {
+	display: inline-flex;
+	align-items: center;
+	gap: calc(var(--px) * .9);
+	height: calc(var(--px) * 11);
+	padding: 0 calc(var(--px) * 2.2);
+	flex: 0 0 auto;
+	border: calc(var(--px) * .5) solid #8b6aa7;
+	border-radius: calc(var(--px) * 1.8);
+	background: rgba(255, 255, 255, .07);
+	color: #f2e8ff !important;
+	font-size: calc(var(--px) * 4.2) !important;
+	font-weight: 800;
+	line-height: 1;
+	white-space: nowrap;
+	transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+
+.as-hide-unavailable::before {
+	content: "";
+	width: calc(var(--px) * 2.1);
+	height: calc(var(--px) * 2.1);
+	flex: 0 0 auto;
+	border-radius: 50%;
+	background: rgba(255, 255, 255, .28);
+}
+
+.as-hide-unavailable:hover {
+	background: rgba(255, 255, 255, .16);
+	border-color: #d4b8ec;
+}
+
+.as-hide-unavailable.is-active {
+	background: linear-gradient(180deg, rgba(103, 239, 130, .34), rgba(42, 124, 67, .42));
+	border-color: #9af2ad;
+	color: #eaffef !important;
+	box-shadow: inset 0 0 0 calc(var(--px) * .3) rgba(154, 242, 173, .45);
+}
+
+.as-hide-unavailable.is-active::before {
+	background: var(--as-green);
+	box-shadow: 0 0 calc(var(--px) * 1) var(--as-green);
+}
+
 .as-grid {
 	flex: 1 1 auto;
 	min-height: 0;
@@ -852,6 +896,16 @@
 	color: #ffb8c1;
 	font-size: calc(var(--px) * 5);
 	text-align: center;
+}
+
+/* Blocks stray mouse clicks on the native shop while a bulk purchase is applied. */
+.as-purchase-shield {
+	position: fixed;
+	inset: 0;
+	z-index: 2147483000;
+	cursor: progress;
+	background: rgba(8, 4, 14, .18);
+	touch-action: none;
 }
 
 /* Narrow co-op panes: stack information above purchase controls and wrap the toolbar. */

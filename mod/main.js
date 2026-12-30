@@ -8,7 +8,7 @@
  */
 
 const AS_MOD_ID = "noobs-allshop"
-const AS_VERSION = "1.2.0"
+const AS_VERSION = "1.2.1"
 const AS_LOG = "[NoobsAllShop]"
 const AS_HIDE_UNAVAILABLE_KEY = "noobs-allshop.hideUnavailable"
 // Zero-price unlimited items only exist in the cheat shop. The quantity still
@@ -375,6 +375,19 @@ function isTypingIn(state) {
 	return !!(state?.typing && state.el?.contains(document.activeElement))
 }
 
+function beginTyping(state) {
+	if (!state || state.typing) return
+	state.typing = true
+	state.previousMoveIgnore = state.player.UI_Move_Ignore
+	state.player.UI_Move_Ignore = true
+}
+
+function endTyping(state) {
+	if (!state?.typing) return
+	state.typing = false
+	if (state.player) state.player.UI_Move_Ignore = state.previousMoveIgnore ?? false
+}
+
 function ensureCatalogPatches(player) {
 	if (!player?.SN) return
 	if (!player.SN.__allshopPressWrapped) {
@@ -397,7 +410,7 @@ function patchMenuBack() {
 			const state = player ? states.get(player) : null
 			if (state?.active) {
 				if (isTypingIn(state)) {
-					state.searchInput?.blur()
+					document.activeElement?.blur?.()
 					return
 				}
 				if (state.modal) {
@@ -430,6 +443,9 @@ function installEscapeGuard() {
 				}
 			}
 			if (!state) return
+			// Text inputs inside the dialog get the first Escape to cancel the
+			// edit; a second Escape closes the dialog as before.
+			if (isTypingIn(state)) return
 			event.preventDefault()
 			event.stopImmediatePropagation()
 			closeModal(state)
@@ -804,7 +820,7 @@ function focusElement(state, el) {
 function focusElementLater(state, el) {
 	if (!el) return
 	requestAnimationFrame(() => {
-		if (state.active && el.isConnected) focusElement(state, el)
+		if (state.active && el.isConnected && !isTypingIn(state)) focusElement(state, el)
 	})
 }
 
@@ -997,6 +1013,64 @@ function noteFor(state, group, variant, ev) {
 	return { text: t("ownedCap", { owned: ev.owned, cap: ev.limit }), warning: ev.stock <= 0 }
 }
 
+function setQuantityButtonEnabled(el, enabled) {
+	if (!el) return
+	el.classList.toggle("focusable", !!enabled)
+	el.classList.toggle("is-disabled", !enabled)
+	el.setAttribute("aria-disabled", enabled ? "false" : "true")
+}
+
+// Update the live total and the enabled state of the quantity controls without
+// rebuilding the dialog. Rebuilding would destroy the focused input while the
+// player is typing, which also breaks numpad entry and text selection.
+function syncQuantityControls(state, options = {}) {
+	const m = state.modal
+	if (!m) return
+	const player = state.player
+	const variant = m.variant
+	const ev = evaluateVariant(state, variant)
+	const maxQty = getMaxBuyable(state, variant)
+	let qty = Math.floor(Number(m.qty))
+	if (!Number.isFinite(qty) || qty < 0) qty = 0
+	if (qty > maxQty) qty = maxQty
+	m.qty = qty
+
+	const input = m.buyHost.querySelector('[data-role="qtyInput"]')
+	if (input) {
+		const editable = maxQty > 0 && !state.purchasing
+		if (options.updateInput || document.activeElement !== input) input.value = String(qty)
+		input.disabled = !editable
+		input.classList.toggle("is-disabled", !editable)
+		input.setAttribute("aria-disabled", editable ? "false" : "true")
+	}
+
+	const total = ev.price * qty
+	const poor = ev.price > 0 && currentCoins(player) < total
+	const totalLabel = m.buyHost.querySelector(".as-total-label")
+	const totalValue = m.buyHost.querySelector(".as-total-value")
+	if (totalLabel) {
+		totalLabel.textContent = poor ? t("coinsShort", { n: formatNumber(Math.max(0, total - currentCoins(player))) }) : t("total")
+	}
+	if (totalValue) {
+		totalValue.classList.toggle("is-poor", poor)
+		totalValue.innerHTML = `<img src="coin_icon_gray.png" alt="">${escapeHtml(formatNumber(total))}`
+	}
+
+	let buyLabel = t("buy")
+	if (ev.stock <= 0) buyLabel = ev.reason === "noSlots" ? t("noSlots") : ev.reason === "ownedHigher" ? t("ownedHigher") : ev.reason === "restricted" ? t("buyBlocked") : t("soldOut")
+	else if (maxQty <= 0) buyLabel = t("noFunds")
+	else if (state.purchasing) buyLabel = t("bulkBlocked")
+
+	const buy = m.buyHost.querySelector('[data-role="buy"]')
+	if (buy) {
+		buy.textContent = buyLabel
+		setQuantityButtonEnabled(buy, ev.stock > 0 && maxQty > 0 && qty >= 1 && !state.purchasing)
+	}
+	setQuantityButtonEnabled(m.buyHost.querySelector('[data-role="qtyMinus"]'), qty > 1 && !state.purchasing)
+	setQuantityButtonEnabled(m.buyHost.querySelector('[data-role="qtyPlus"]'), qty < maxQty && !state.purchasing)
+	setQuantityButtonEnabled(m.buyHost.querySelector('[data-role="qtyMax"]'), maxQty > 1 && qty < maxQty && !state.purchasing)
+}
+
 function renderDetailControls(state, focusRoleName) {
 	const m = state.modal
 	if (!m) return
@@ -1034,7 +1108,7 @@ function renderDetailControls(state, focusRoleName) {
 			<div class="as-section-label"><span>${escapeHtml(t("quantity"))}</span><span>${escapeHtml(stockText)}</span></div>
 			<div class="as-qty-row">
 				<button type="button" class="as-qty-btn" data-role="qtyMinus" aria-label="Decrease">−</button>
-				<div class="as-qty-value">${escapeHtml(formatNumber(qty))}</div>
+				<input class="as-qty-input" data-role="qtyInput" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="15" autocomplete="off" spellcheck="false" aria-label="${escapeHtml(t("quantity"))}" value="${escapeHtml(qty)}">
 				<button type="button" class="as-qty-btn" data-role="qtyPlus" aria-label="Increase">+</button>
 				<button type="button" class="as-qty-btn is-max" data-role="qtyMax">${escapeHtml(t("max"))}</button>
 			</div>
@@ -1062,40 +1136,92 @@ function renderDetailControls(state, focusRoleName) {
 		})
 	}
 
+	const input = m.buyHost.querySelector('[data-role="qtyInput"]')
+	if (input) {
+		input.addEventListener("focus", () => {
+			m.qtyBeforeEdit = m.qty
+			beginTyping(state)
+			input.select()
+		})
+		input.addEventListener("blur", () => {
+			endTyping(state)
+			if (state.modal !== m || !input.isConnected) return
+			const nextMax = getMaxBuyable(state, m.variant)
+			m.qty = nextMax > 0 ? Math.min(Math.max(0, Math.floor(Number(m.qty) || 0)), nextMax) : 0
+			syncQuantityControls(state, { updateInput: true })
+		})
+		input.addEventListener("input", (event) => {
+			event.stopPropagation()
+			if (state.purchasing) return
+			const nextMax = getMaxBuyable(state, m.variant)
+			let digits = input.value.replace(/[^0-9]/g, "")
+			digits = digits.replace(/^0+(?=\d)/, "")
+			let next = digits ? Number(digits) : 0
+			if (!Number.isFinite(next)) next = 0
+			if (next > nextMax) next = nextMax
+			m.qty = next
+			if (digits === "") input.value = ""
+			else if (input.value !== String(next)) input.value = String(next)
+			syncQuantityControls(state)
+		})
+		input.addEventListener("keydown", (event) => {
+			event.stopPropagation()
+			if (event.key === "Enter") {
+				event.preventDefault()
+				const nextMax = getMaxBuyable(state, m.variant)
+				m.qty = Math.min(Math.max(1, Number(m.qty) || 1), nextMax)
+				syncQuantityControls(state, { updateInput: true })
+				input.select()
+			} else if (event.key === "Escape") {
+				event.preventDefault()
+				const nextMax = getMaxBuyable(state, m.variant)
+				const previous = Number(m.qtyBeforeEdit)
+				m.qty = nextMax > 0 ? Math.min(previous >= 1 ? previous : 1, nextMax) : 0
+				syncQuantityControls(state, { updateInput: true })
+				input.blur()
+			}
+		})
+		input.addEventListener("keyup", (event) => event.stopPropagation())
+	}
+
 	const minus = m.buyHost.querySelector('[data-role="qtyMinus"]')
-	if (minus && qty > 1) {
+	if (minus) {
 		makeFocusable(state, minus, () => {
 			if (state.purchasing) return
-			m.qty = Math.max(1, m.qty - 1)
+			const nextMax = getMaxBuyable(state, m.variant)
+			m.qty = Math.min(nextMax, Math.max(1, Math.floor(Number(m.qty) || 0) - 1))
 			updateModal(state, "qtyMinus")
 		})
-	} else if (minus) minus.classList.add("is-disabled")
+	}
 
 	const plus = m.buyHost.querySelector('[data-role="qtyPlus"]')
-	if (plus && qty < maxQty) {
+	if (plus) {
 		makeFocusable(state, plus, () => {
 			if (state.purchasing) return
-			m.qty = Math.min(maxQty, m.qty + 1)
+			const nextMax = getMaxBuyable(state, m.variant)
+			m.qty = Math.max(1, Math.min(nextMax, Math.floor(Number(m.qty) || 0) + 1))
 			updateModal(state, "qtyPlus")
 		})
-	} else if (plus) plus.classList.add("is-disabled")
+	}
 
 	const maxBtn = m.buyHost.querySelector('[data-role="qtyMax"]')
-	if (maxBtn && maxQty > 1 && qty < maxQty) {
+	if (maxBtn) {
 		makeFocusable(state, maxBtn, () => {
 			if (state.purchasing) return
-			m.qty = maxQty
+			const nextMax = getMaxBuyable(state, m.variant)
+			if (nextMax <= 0) return
+			m.qty = nextMax
 			updateModal(state, "qtyMax")
 		})
-	} else if (maxBtn) maxBtn.classList.add("is-disabled")
+	}
 
 	const buy = m.buyHost.querySelector('[data-role="buy"]')
-	if (buy && ev.stock > 0 && maxQty > 0 && !state.purchasing) {
-		makeFocusable(state, buy, () => attemptPurchase(state, qty))
-	}
+	if (buy) makeFocusable(state, buy, () => attemptPurchase(state, m.qty))
 
 	const back = m.buyHost.querySelector('[data-role="back"]')
 	if (back) makeFocusable(state, back, () => closeModal(state))
+
+	syncQuantityControls(state, { updateInput: true })
 
 	// Let the native spatial navigation pick from the freshly rebuilt controls.
 	if (focusRoleName) focusModalRole(state, focusRoleName)
@@ -1203,6 +1329,8 @@ function closeModal(state, options = {}) {
 		showToast(state, t("bulkBlocked"), true)
 		return
 	}
+	if (isTypingIn(state)) document.activeElement?.blur?.()
+	endTyping(state)
 	const tip = state.modal.tip
 	if (tip?.element) tip.element.remove()
 	state.modal = null
@@ -1695,15 +1823,21 @@ function attemptPurchase(state, requestedQty) {
 	const variant = m.variant
 	const ev = evaluateVariant(state, variant)
 	const maxQty = getMaxBuyable(state, variant)
-	const qty = Math.min(Math.max(1, Number(requestedQty) || 1), maxQty)
-	const total = ev.price * qty
+	const requested = Math.floor(Number(requestedQty))
 
-	if (ev.stock <= 0 || maxQty <= 0 || qty < 1) {
+	if (ev.stock <= 0 || maxQty <= 0) {
 		playFail(state)
 		showToast(state, ev.stock <= 0 ? t("soldOut") : t("noFunds"), true)
 		updateModal(state, "buy")
 		return
 	}
+	if (!Number.isFinite(requested) || requested < 1) {
+		playFail(state)
+		showToast(state, t("buyBlocked"), true)
+		return
+	}
+	const qty = Math.min(requested, maxQty)
+	const total = ev.price * qty
 	if (currentCoins(player) < total) {
 		playFail(state)
 		showToast(state, t("noFunds"), true)
@@ -1796,13 +1930,10 @@ function buildToolbar(state) {
 	})
 	search.addEventListener("keyup", (event) => event.stopPropagation())
 	search.addEventListener("focus", () => {
-		state.typing = true
-		state.previousMoveIgnore = state.player.UI_Move_Ignore
-		state.player.UI_Move_Ignore = true
+		beginTyping(state)
 	})
 	search.addEventListener("blur", () => {
-		state.typing = false
-		state.player.UI_Move_Ignore = state.previousMoveIgnore ?? false
+		endTyping(state)
 	})
 
 	for (const button of el.querySelectorAll(".as-tab")) {

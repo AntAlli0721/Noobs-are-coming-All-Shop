@@ -111,6 +111,10 @@
 	background: rgba(0, 0, 0, .48);
 	border: calc(var(--px) * .5) solid rgba(255, 255, 255, .18);
 	border-radius: calc(var(--px) * 1.8);
+	/* The game's global label rule disables pointer events; the search field
+	   is a real text box and must opt back in to mouse selection and focus. */
+	pointer-events: auto !important;
+	cursor: text;
 }
 
 .as-search-wrap:focus-within {
@@ -126,6 +130,7 @@
 }
 
 .as-search {
+	pointer-events: auto !important;
 	width: 100%;
 	min-width: 0;
 	height: 100%;
@@ -137,6 +142,7 @@
 	font-size: calc(var(--px) * 4.8) !important;
 	user-select: text !important;
 	-webkit-user-select: text !important;
+	cursor: text;
 }
 
 .as-search::placeholder {
@@ -729,8 +735,9 @@
 	font-size: calc(var(--px) * 4) !important;
 }
 
-.as-qty-value {
-	flex: 1 1 auto;
+.as-qty-input {
+	flex: 1 1 0;
+	width: 0;
 	min-width: calc(var(--px) * 14);
 	padding: calc(var(--px) * 1.4) calc(var(--px) * 1);
 	border: calc(var(--px) * .35) solid rgba(255, 255, 255, .1);
@@ -740,6 +747,22 @@
 	font-size: calc(var(--px) * 4.8);
 	font-weight: 800;
 	text-align: center;
+	pointer-events: auto !important;
+	user-select: text !important;
+	-webkit-user-select: text !important;
+	cursor: text;
+}
+
+.as-qty-input:focus {
+	outline: none;
+	border-color: var(--as-pink-soft) !important;
+	background: rgba(0, 0, 0, .5) !important;
+	box-shadow: 0 0 0 calc(var(--px) * .45) rgba(255, 79, 154, .3);
+}
+
+.as-qty-input.is-disabled {
+	opacity: .55;
+	cursor: not-allowed;
 }
 
 .as-buy-row {
